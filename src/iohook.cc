@@ -13,7 +13,7 @@
 #include <queue>
 
 using namespace v8;
-using Callback = Nan::Callback;
+
 static bool sIsRunning = false;
 static bool sIsDebug = false;
 
@@ -21,10 +21,8 @@ static HookProcessWorker* sIOHook = nullptr;
 
 static std::queue<uiohook_event> zqueue;
 
-// Native thread errors.
 #define UIOHOOK_ERROR_THREAD_CREATE       0x10
 
-// Thread and mutex variables.
 #ifdef _WIN32
 static HANDLE hook_thread;
 
@@ -64,47 +62,35 @@ bool logger_proc(unsigned int level, const char *format, ...) {
   return status;
 }
 
-// NOTE: The following callback executes on the same thread that hook_run() is called
-// from.  This is important because hook_run() attaches to the operating systems
-// event dispatcher and may delay event delivery to the target application.
-// Furthermore, some operating systems may choose to disable your hook if it
-// takes to long to process.  If you need to do any extended processing, please
-// do so by copying the event to your own queued dispatch thread.
 void dispatch_proc(uiohook_event * const event) {
   switch (event->type) {
     case EVENT_HOOK_ENABLED:
-      // Lock the running mutex so we know if the hook is enabled.
       #ifdef _WIN32
       EnterCriticalSection(&hook_running_mutex);
       #else
       pthread_mutex_lock(&hook_running_mutex);
       #endif
 
-      // Unlock the control mutex so hook_enable() can continue.
       #ifdef _WIN32
       WakeConditionVariable(&hook_control_cond);
       LeaveCriticalSection(&hook_control_mutex);
       #else
-      // Unlock the control mutex so hook_enable() can continue.
       pthread_cond_signal(&hook_control_cond);
       pthread_mutex_unlock(&hook_control_mutex);
       #endif
       break;
 
     case EVENT_HOOK_DISABLED:
-      // Lock the control mutex until we exit.
       #ifdef _WIN32
       EnterCriticalSection(&hook_control_mutex);
       #else
       pthread_mutex_lock(&hook_control_mutex);
       #endif
 
-      // Unlock the running mutex so we know if the hook is disabled.
       #ifdef _WIN32
       LeaveCriticalSection(&hook_running_mutex);
       #else
       #if defined(__APPLE__) && defined(__MACH__)
-      // Stop the main runloop so that this program ends.
       CFRunLoopStop(CFRunLoopGetMain());
       #endif
 
@@ -124,7 +110,9 @@ void dispatch_proc(uiohook_event * const event) {
       uiohook_event event_copy;
       memcpy(&event_copy, event, sizeof(uiohook_event));
       zqueue.push(event_copy);
-      sIOHook->fHookExecution->Send(event, sizeof(uiohook_event));
+      if (sIOHook != nullptr && sIOHook->fHookExecution != nullptr) {
+        sIOHook->fHookExecution->Send(event, sizeof(uiohook_event));
+      }
       break;
   }
 }
@@ -134,7 +122,6 @@ DWORD WINAPI hook_thread_proc(LPVOID arg) {
 #else
 void *hook_thread_proc(void *arg) {
 #endif
-  // Set the hook status.
   int status = hook_run();
   if (status != UIOHOOK_SUCCESS) {
     #ifdef _WIN32
@@ -144,16 +131,12 @@ void *hook_thread_proc(void *arg) {
     #endif
   }
 
-  // Make sure we signal that we have passed any exception throwing code for
-  // the waiting hook_enable().
   #ifdef _WIN32
   WakeConditionVariable(&hook_control_cond);
   LeaveCriticalSection(&hook_control_mutex);
 
   return status;
   #else
-  // Make sure we signal that we have passed any exception throwing code for
-  // the waiting hook_enable().
   pthread_cond_signal(&hook_control_cond);
   pthread_mutex_unlock(&hook_control_mutex);
 
@@ -162,23 +145,18 @@ void *hook_thread_proc(void *arg) {
 }
 
 int hook_enable() {
-  // Lock the thread control mutex.  This will be unlocked when the
-  // thread has finished starting, or when it has fully stopped.
   #ifdef _WIN32
   EnterCriticalSection(&hook_control_mutex);
   #else
   pthread_mutex_lock(&hook_control_mutex);
   #endif
 
-  // Set the initial status.
   int status = UIOHOOK_FAILURE;
 
   #ifndef _WIN32
-  // Create the thread attribute.
   pthread_attr_t hook_thread_attr;
   pthread_attr_init(&hook_thread_attr);
 
-  // Get the policy and priority for the thread attr.
   int policy;
   pthread_attr_getschedpolicy(&hook_thread_attr, &policy);
   int priority = sched_get_priority_max(policy);
@@ -194,33 +172,24 @@ int hook_enable() {
   if (pthread_create(&hook_thread, &hook_thread_attr, hook_thread_proc, hook_thread_status) == 0) {
   #endif
     #if defined(_WIN32)
-    // Attempt to set the thread priority to time critical.
     if (SetThreadPriority(hook_thread, THREAD_PRIORITY_TIME_CRITICAL) == 0) {
       logger_proc(LOG_LEVEL_WARN, "%s [%u]: Could not set thread priority %li for thread %#p! (%#lX)\n",
           __FUNCTION__, __LINE__, (long) THREAD_PRIORITY_TIME_CRITICAL,
           hook_thread, (unsigned long) GetLastError());
     }
     #elif (defined(__APPLE__) && defined(__MACH__)) || _POSIX_C_SOURCE >= 200112L
-    // Some POSIX revisions do not support pthread_setschedprio so we will
-    // use pthread_setschedparam instead.
     struct sched_param param = { .sched_priority = priority };
     if (pthread_setschedparam(hook_thread, SCHED_OTHER, &param) != 0) {
       logger_proc(LOG_LEVEL_WARN, "%s [%u]: Could not set thread priority %i for thread 0x%lX!\n",
           __FUNCTION__, __LINE__, priority, (unsigned long) hook_thread);
     }
     #else
-    // Raise the thread priority using glibc pthread_setschedprio.
     if (pthread_setschedprio(hook_thread, priority) != 0) {
       logger_proc(LOG_LEVEL_WARN, "%s [%u]: Could not set thread priority %i for thread 0x%lX!\n",
           __FUNCTION__, __LINE__, priority, (unsigned long) hook_thread);
     }
     #endif
 
-
-    // Wait for the thread to indicate that it has passed the
-    // initialization portion by blocking until either a EVENT_HOOK_ENABLED
-    // event is received or the thread terminates.
-    // NOTE This unlocks the hook_control_mutex while we wait.
     #ifdef _WIN32
     SleepConditionVariableCS(&hook_control_cond, &hook_control_mutex, INFINITE);
     #else
@@ -232,10 +201,6 @@ int hook_enable() {
     #else
     if (pthread_mutex_trylock(&hook_running_mutex) == 0) {
     #endif
-      // Lock Successful; The hook is not running but the hook_control_cond
-      // was signaled!  This indicates that there was a startup problem!
-
-      // Get the status back from the thread.
       #ifdef _WIN32
       WaitForSingleObject(hook_thread,  INFINITE);
       GetExitCodeThread(hook_thread, hook_thread_status);
@@ -245,9 +210,6 @@ int hook_enable() {
       #endif
     }
     else {
-      // Lock Failure; The hook is currently running and wait was signaled
-      // indicating that we have passed all possible start checks.  We can
-      // always assume a successful startup at this point.
       status = UIOHOOK_SUCCESS;
     }
 
@@ -260,7 +222,6 @@ int hook_enable() {
     status = UIOHOOK_ERROR_THREAD_CREATE;
   }
 
-  // Make sure the control mutex is unlocked.
   #ifdef _WIN32
   LeaveCriticalSection(&hook_control_mutex);
   #else
@@ -271,10 +232,7 @@ int hook_enable() {
 }
 
 void run() {
-  // Lock the thread control mutex.  This will be unlocked when the
-  // thread has finished starting, or when it has fully stopped.
   #ifdef _WIN32
-  // Create event handles for the thread hook.
   InitializeCriticalSection(&hook_running_mutex);
   InitializeCriticalSection(&hook_control_mutex);
   InitializeConditionVariable(&hook_control_cond);
@@ -284,23 +242,17 @@ void run() {
   pthread_cond_init(&hook_control_cond, NULL);
   #endif
 
-  // Set the logger callback for library output.
   hook_set_logger_proc(&logger_proc);
 
-  // Set the event callback for uiohook events.
   hook_set_dispatch_proc(&dispatch_proc);
 
-  // Start the hook and block.
-  // NOTE If EVENT_HOOK_ENABLED was delivered, the status will always succeed.
   int status = hook_enable();
   switch (status) {
     case UIOHOOK_SUCCESS:
-      // We no longer block, so we need to explicitly wait for the thread to die.
       #ifdef _WIN32
       WaitForSingleObject(hook_thread,  INFINITE);
       #else
       #if defined(__APPLE__) && defined(__MACH__)
-      // NOTE Darwin requires that you start your own runloop from main.
       CFRunLoopRun();
       #endif
 
@@ -308,13 +260,10 @@ void run() {
       #endif
       break;
 
-    // System level errors.
     case UIOHOOK_ERROR_OUT_OF_MEMORY:
       logger_proc(LOG_LEVEL_ERROR, "Failed to allocate memory. (%#X)\n", status);
       break;
 
-
-    // X11 specific errors.
     case UIOHOOK_ERROR_X_OPEN_DISPLAY:
       logger_proc(LOG_LEVEL_ERROR, "Failed to open X11 display. (%#X)\n", status);
       break;
@@ -335,14 +284,10 @@ void run() {
       logger_proc(LOG_LEVEL_ERROR, "Failed to enable XRecord context. (%#X)\n", status);
       break;
 
-
-    // Windows specific errors.
     case UIOHOOK_ERROR_SET_WINDOWS_HOOK_EX:
       logger_proc(LOG_LEVEL_ERROR, "Failed to register low level windows hook. (%#X)\n", status);
       break;
 
-
-    // Darwin specific errors.
     case UIOHOOK_ERROR_AXAPI_DISABLED:
       logger_proc(LOG_LEVEL_ERROR, "Failed to enable access for assistive devices. (%#X)\n", status);
       break;
@@ -363,7 +308,6 @@ void run() {
       logger_proc(LOG_LEVEL_ERROR, "Failed to create apple run loop observer. (%#X)\n", status);
       break;
 
-    // Default error.
     case UIOHOOK_FAILURE:
     default:
       logger_proc(LOG_LEVEL_ERROR, "An unknown hook error occurred. (%#X)\n", status);
@@ -374,17 +318,14 @@ void run() {
 void stop() {
   int status = hook_stop();
   switch (status) {
-    // System level errors.
     case UIOHOOK_ERROR_OUT_OF_MEMORY:
       logger_proc(LOG_LEVEL_ERROR, "Failed to allocate memory. (%#X)", status);
       break;
 
     case UIOHOOK_ERROR_X_RECORD_GET_CONTEXT:
-      // NOTE This is the only platform specific error that occurs on hook_stop().
       logger_proc(LOG_LEVEL_ERROR, "Failed to get XRecord context. (%#X)", status);
       break;
 
-    // Default error.
     case UIOHOOK_FAILURE:
     default:
       logger_proc(LOG_LEVEL_ERROR, "An unknown hook error occurred. (%#X)", status);
@@ -392,7 +333,6 @@ void stop() {
   }
 
   #ifdef _WIN32
-  // Create event handles for the thread hook.
   CloseHandle(hook_thread);
   DeleteCriticalSection(&hook_running_mutex);
   DeleteCriticalSection(&hook_control_mutex);
@@ -401,13 +341,6 @@ void stop() {
   pthread_mutex_destroy(&hook_control_mutex);
   pthread_cond_destroy(&hook_control_cond);
   #endif
-}
-
-HookProcessWorker::HookProcessWorker(Nan::Callback * callback) :
-Nan::AsyncProgressWorkerBase<uiohook_event>(callback),
-fHookExecution(nullptr)
-{
-
 }
 
 v8::Local<v8::Object> fillEventObject(uiohook_event event) {
@@ -475,65 +408,72 @@ v8::Local<v8::Object> fillEventObject(uiohook_event event) {
   return obj;
 }
 
-void HookProcessWorker::HandleProgressCallback(const uiohook_event * event, size_t size)
-{
+HookProcessWorker::HookProcessWorker(Nan::Callback *callback)
+  : Nan::AsyncProgressWorkerBase<uiohook_event>(callback),
+    fHookExecution(nullptr) {
+  v8::Local<v8::Object> obj = Nan::New<v8::Object>();
+  persistentHandle.Reset(v8::Isolate::GetCurrent(), obj);
+  persistentHandle.SetWeak(this, CleanupCallback, Nan::WeakCallbackType::kParameter);
+}
+
+HookProcessWorker::~HookProcessWorker() {
+  persistentHandle.Reset();
+}
+
+void HookProcessWorker::CleanupCallback(Nan::WeakCallbackInfo<HookProcessWorker> const& info) {
+  HookProcessWorker* worker = info.GetParameter();
+  delete worker;
+  sIOHook = nullptr;
+}
+
+void HookProcessWorker::HandleProgressCallback(const uiohook_event * event, size_t size) {
   uiohook_event ev;
+  Nan::HandleScope scope;
+
   while (!zqueue.empty()) {
     ev = zqueue.front();
 
-    HandleScope scope(Isolate::GetCurrent());
-
     v8::Local<v8::Object> obj = fillEventObject(ev);
 
-    v8::Local<v8::Value> argv[] = { obj };
-    callback->Call(1, argv);
+    if (callback != nullptr) {
+      v8::Local<v8::Value> argv[] = { obj };
+      callback->Call(1, argv);
+    }
 
     zqueue.pop();
   }
 }
 
-void HookProcessWorker::Execute(const Nan::AsyncProgressWorkerBase<uiohook_event>::ExecutionProgress& progress)
-{
+void HookProcessWorker::Execute(const Nan::AsyncProgressWorkerBase<uiohook_event>::ExecutionProgress& progress) {
   fHookExecution = &progress;
   run();
 }
 
-void HookProcessWorker::Stop()
-{
+void HookProcessWorker::Stop() {
   stop();
   sIsRunning = false;
 }
 
 NAN_METHOD(GrabMouseClick) {
-  if (info.Length() > 0)
-  {
+  if (info.Length() > 0) {
     grab_mouse_click(info[0]->IsTrue());
   }
 }
 
 NAN_METHOD(DebugEnable) {
-  if (info.Length() > 0)
-  {
+  if (info.Length() > 0) {
     sIsDebug = info[0]->IsTrue();
   }
 }
 
 NAN_METHOD(StartHook) {
-  //allow one single execution
-  if (sIsRunning == false)
-  {
-    if (info.Length() > 0)
-    {
+  if (sIsRunning == false) {
+    if (info.Length() > 0) {
       if (info.Length() == 2) {
-        if (info[1]->IsTrue()) {
-          sIsDebug = true;
-        } else {
-          sIsDebug = false;
-        }
+        sIsDebug = info[1]->IsTrue();
       }
-      if (info[0]->IsFunction())
-      {
-        Callback* callback = new Callback(info[0].As<Function>());
+      if (info[0]->IsFunction()) {
+        Nan::Callback* callback = new Nan::Callback(info[0].As<Function>());
         sIOHook = new HookProcessWorker(callback);
         Nan::AsyncQueueWorker(sIOHook);
         sIsRunning = true;
@@ -543,10 +483,9 @@ NAN_METHOD(StartHook) {
 }
 
 NAN_METHOD(StopHook) {
-  //allow one single execution
-  if ((sIsRunning == true) && (sIOHook != nullptr))
-  {
+  if ((sIsRunning == true) && (sIOHook != nullptr)) {
     sIOHook->Stop();
+    sIOHook = nullptr;
   }
 }
 
