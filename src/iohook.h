@@ -6,6 +6,9 @@
 
 #include "uiohook.h"
 
+// Forward declaration for weak callback data
+struct WeakCallbackData;
+
 class HookProcessWorker : public Nan::AsyncProgressWorkerBase<uiohook_event>
 {
   public:
@@ -13,6 +16,8 @@ class HookProcessWorker : public Nan::AsyncProgressWorkerBase<uiohook_event>
     typedef Nan::AsyncProgressWorkerBase<uiohook_event>::ExecutionProgress HookExecution;
   
     HookProcessWorker(Nan::Callback * callback);
+    
+    ~HookProcessWorker();
   
     void Execute(const ExecutionProgress& progress);
   
@@ -21,4 +26,7 @@ class HookProcessWorker : public Nan::AsyncProgressWorkerBase<uiohook_event>
     void Stop();
   
     const HookExecution* fHookExecution;
+    
+    // Weak callback data for proper memory management
+    WeakCallbackData* weakCallbackData;
 };
