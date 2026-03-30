@@ -403,11 +403,54 @@ void stop() {
   #endif
 }
 
+// Weak callback data structure for proper cleanup
+typedef struct {
+  Nan::Persistent<v8::Function>* persistent;
+  Nan::Callback* callback;
+} WeakCallbackData;
+
+// Static weak callback for cleanup when callback is garbage collected
+static void WeakCallback(const Nan::WeakCallbackInfo<WeakCallbackData>& data) {
+  WeakCallbackData* callbackData = data.GetParameter();
+  if (callbackData->persistent != nullptr) {
+    delete callbackData->persistent;
+    callbackData->persistent = nullptr;
+  }
+  // Note: callback is owned by HookProcessWorker and will be cleaned up there
+  delete callbackData;
+}
+
 HookProcessWorker::HookProcessWorker(Nan::Callback * callback) :
 Nan::AsyncProgressWorkerBase<uiohook_event>(callback),
-fHookExecution(nullptr)
+fHookExecution(nullptr),
+weakCallbackData(nullptr)
 {
+  // Create weak callback data for proper memory management
+  weakCallbackData = new WeakCallbackData();
+  weakCallbackData->callback = callback;
+  weakCallbackData->persistent = nullptr;
+  
+  // If callback has a persistent handle, set up weak callback
+  if (callback != nullptr) {
+    v8::Local<v8::Function> func = callback->GetFunction();
+    if (!func.IsEmpty()) {
+      weakCallbackData->persistent = new Nan::Persistent<v8::Function>(func);
+      weakCallbackData->persistent->SetWeak(weakCallbackData, WeakCallback, Nan::WeakCallbackType::kParameter);
+    }
+  }
+}
 
+HookProcessWorker::~HookProcessWorker() {
+  // Clean up weak callback data
+  if (weakCallbackData != nullptr) {
+    if (weakCallbackData->persistent != nullptr) {
+      weakCallbackData->persistent->Reset();
+      delete weakCallbackData->persistent;
+      weakCallbackData->persistent = nullptr;
+    }
+    delete weakCallbackData;
+    weakCallbackData = nullptr;
+  }
 }
 
 v8::Local<v8::Object> fillEventObject(uiohook_event event) {
@@ -486,7 +529,11 @@ void HookProcessWorker::HandleProgressCallback(const uiohook_event * event, size
     v8::Local<v8::Object> obj = fillEventObject(ev);
 
     v8::Local<v8::Value> argv[] = { obj };
-    callback->Call(1, argv);
+    
+    // Check if callback is still valid before calling
+    if (callback != nullptr) {
+      callback->Call(1, argv);
+    }
 
     zqueue.pop();
   }
@@ -547,6 +594,8 @@ NAN_METHOD(StopHook) {
   if ((sIsRunning == true) && (sIOHook != nullptr))
   {
     sIOHook->Stop();
+    // Note: sIOHook will be deleted by AsyncWorker's Destroy() mechanism
+    sIOHook = nullptr;
   }
 }
 
